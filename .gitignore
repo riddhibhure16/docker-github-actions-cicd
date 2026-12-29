@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+.venv/
+.env
+*.tfstate*
+.terraform/
+*.tfvars
+!*.tfvars.example
+.DS_Store
+.coverage
+htmlcov/
