@@ -1,0 +1,86 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  IMAGE_NAME: cloud-demo-app
+
+jobs:
+  test:
+    name: Unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run tests
+        run: python -m unittest discover -s tests -v
+
+  build:
+    name: Build & scan image
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Docker image
+        run: docker build -t $IMAGE_NAME:${{ github.sha }} .
+      # Vulnerability scan: fail the pipeline on fixable HIGH/CRITICAL CVEs.
+      - name: Scan image with Trivy
+        uses: aquasecurity/trivy-action@0.24.0
+        with:
+          image-ref: ${{ env.IMAGE_NAME }}:${{ github.sha }}
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+      - name: Smoke test container
+        run: |
+          docker run -d --name smoke -p 8080:8080 $IMAGE_NAME:${{ github.sha }}
+          for i in $(seq 1 10); do
+            curl -fs http://127.0.0.1:8080/health && break || sleep 2
+          done
+          curl -fs http://127.0.0.1:8080/health
+          docker rm -f smoke
+
+  # Push + deploy only from main, and only when AWS is configured.
+  # Set repo variable AWS_DEPLOY_ENABLED=true plus secrets
+  # AWS_ROLE_ARN (OIDC, no long-lived keys), AWS_REGION, ECR_REPOSITORY.
+  deploy:
+    name: Push to ECR & deploy
+    needs: build
+    if: github.ref == 'refs/heads/main' && vars.AWS_DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      contents: read
+      id-token: write # OIDC federation to AWS — no stored access keys
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ secrets.AWS_REGION }}
+      - name: Login to Amazon ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+      - name: Build & push image
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+          REPOSITORY: ${{ secrets.ECR_REPOSITORY }}
+        run: |
+          docker build -t $REGISTRY/$REPOSITORY:${{ github.sha }} .
+          docker push $REGISTRY/$REPOSITORY:${{ github.sha }}
+      # Deploy step is intentionally gated behind the `production`
+      # environment approval. Point this at your ECS service / EC2 target:
+      # - name: Deploy to ECS
+      #   run: aws ecs update-service --cluster <cluster> --service <service> --force-new-deployment
+      - name: Deploy (gated)
+        run: echo "Image pushed. Add your ECS/EC2 deploy command here."
